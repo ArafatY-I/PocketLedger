@@ -1,0 +1,31 @@
+{
+  "flutter": {
+    "platforms": {
+      "android": {
+        "default": {
+          "projectId": "event-app-a93cd",
+          "appId": "1:403312611314:android:59528bc4bba92aa83de56b",
+          "fileOutput": "android/app/google-services.json"
+        }
+      },
+      "dart": {
+        "lib/firebase_options.dart": {
+          "projectId": "event-app-a93cd",
+          "configurations": {
+            "android": "1:403312611314:android:59528bc4bba92aa83de56b",
+            "web": "1:403312611314:web:77a725dbbc6d27be3de56b"
+          }
+        }
+      }
+    }
+  },
+  "firestore": {
+    "rules": "firestore.rules",
+    "indexes": "firestore.indexes.json"
+  },
+  "auth": {
+    "providers": {
+      "emailPassword": true
+    }
+  }
+}

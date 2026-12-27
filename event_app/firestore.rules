@@ -1,0 +1,341 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model — PocketLedger (Standard Edition / Native)
+// ===============================================================
+//
+// Strictly isolated per authenticated user under `users/{uid}`.
+// All timestamps accept both client `Timestamp` values and
+// `FieldValue.serverTimestamp()` writes.
+//
+// Collection: users
+// Document ID: {uid} (must match Firebase Auth UID)
+// Fields:
+//   - uid: string (required, immutable, must equal {uid})
+//   - displayName: string (required, 1..80 chars)
+//   - email: string (required, 3..254 chars, valid email format; on create must match
+//            auth token email if present; on update must remain unchanged or match
+//            auth token email)
+//   - currencyCode: string (required, matches ^[A-Z]{3}$)
+//   - themeMode: string (required, in ['light', 'dark', 'system'])
+//   - notificationsEnabled: bool (required)
+//   - budgetWarningThreshold: number (required, 0.5..1.0)
+//   - createdAt: timestamp (required, immutable)
+//   - updatedAt: timestamp (required)
+// Access: owner get/create/update/delete; list explicitly denied.
+//
+// Collection: users/{uid}/transactions
+// Document ID: {txId}
+// Fields:
+//   - id: string (required, immutable, must equal {txId})
+//   - userId: string (required, immutable, must equal {uid})
+//   - title: string (required, 1..120 chars)
+//   - amount: number (required, > 0 && <= 1000000000000)
+//   - type: string (required, in ['income', 'expense'])
+//   - categoryId: string (required, 1..64 chars)
+//   - categoryName: string (required, 1..60 chars)
+//   - date: timestamp (required)
+//   - description: string (required, 0..500 chars)
+//   - paymentMethod: string (required, 0..60 chars)
+//   - createdAt: timestamp (required, immutable)
+//   - updatedAt: timestamp (required)
+// Access: owner read (get, list), create, update, delete.
+//
+// Collection: users/{uid}/categories
+// Document ID: {categoryId}
+// Fields:
+//   - id: string (required, immutable, must equal {categoryId})
+//   - userId: string (required, immutable, must equal {uid})
+//   - name: string (required, 1..40 chars)
+//   - type: string (required, in ['income', 'expense'])
+//   - iconKey: string (required, 1..40 chars)
+//   - colorValue: int (required, 0..4294967295 / 32-bit ARGB)
+//   - isDefault: bool (required)
+//   - createdAt: timestamp (required, immutable)
+//   - updatedAt: timestamp (required)
+// Access: owner read (get, list), create, update, delete.
+//
+// Collection: users/{uid}/budgets
+// Document ID: {budgetId}
+// Fields:
+//   - id: string (required, immutable, must equal {budgetId})
+//   - userId: string (required, immutable, must equal {uid})
+//   - categoryId: string (required, 1..64 chars)
+//   - categoryName: string (required, 1..60 chars)
+//   - monthKey: string (required, matches ^\d{4}-(0[1-9]|1[0-2])$)
+//   - limitAmount: number (required, > 0 && <= 1000000000000)
+//   - warningThreshold: number (required, 0.1..1.0)
+//   - createdAt: timestamp (required, immutable)
+//   - updatedAt: timestamp (required)
+// Access: owner read (get, list), create, update, delete.
+//
+// Collection: users/{uid}/savings_goals
+// Document ID: {goalId}
+// Fields:
+//   - id: string (required, immutable, must equal {goalId})
+//   - userId: string (required, immutable, must equal {uid})
+//   - name: string (required, 1..80 chars)
+//   - targetAmount: number (required, > 0 && <= 1000000000000)
+//   - currentAmount: number (required, >= 0 && <= 1000000000000)
+//   - targetDate: timestamp or null (required key, nullable)
+//   - note: string (required, 0..300 chars)
+//   - createdAt: timestamp (required, immutable)
+//   - updatedAt: timestamp (required)
+// Access: owner read (get, list), create, update, delete.
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function hasExactFields(data, fields) {
+      return data.keys().hasAll(fields) && data.keys().hasOnly(fields);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isStringInLength(value, minLen, maxLen) {
+      return value is string && value.size() >= minLen && value.size() <= maxLen;
+    }
+
+    function isNumberInRange(value, minVal, maxVal) {
+      return value is number && value >= minVal && value <= maxVal;
+    }
+
+    function isPositiveNumberMax(value, maxVal) {
+      return value is number && value > 0 && value <= maxVal;
+    }
+
+    function isValidEmail(email) {
+      return isStringInLength(email, 3, 254) &&
+             email.matches("^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$");
+    }
+
+    function isValidTransactionType(value) {
+      return value is string && value in ['income', 'expense'];
+    }
+
+    function hasAuthTokenEmail() {
+      return 'email' in request.auth.token &&
+             request.auth.token.email is string &&
+             request.auth.token.email.size() > 0;
+    }
+
+    function isValidUserEmailOnCreate(data) {
+      return !hasAuthTokenEmail() ||
+             data.email.lower() == request.auth.token.email.lower();
+    }
+
+    function isValidUserEmailOnUpdate(data, existing) {
+      return data.email == existing.email ||
+             (hasAuthTokenEmail() &&
+              data.email.lower() == request.auth.token.email.lower());
+    }
+
+    // ===============================================================
+    // Domain Validators (Used in BOTH create and update rules)
+    // ===============================================================
+
+    function isValidUserProfile(data, uid) {
+      return hasExactFields(data, [
+               'uid',
+               'displayName',
+               'email',
+               'currencyCode',
+               'themeMode',
+               'notificationsEnabled',
+               'budgetWarningThreshold',
+               'createdAt',
+               'updatedAt'
+             ]) &&
+             data.uid is string && data.uid == uid &&
+             isStringInLength(data.displayName, 1, 80) &&
+             isValidEmail(data.email) &&
+             data.currencyCode is string &&
+             data.currencyCode.matches("^[A-Z]{3}$") &&
+             data.themeMode is string &&
+             data.themeMode in ['light', 'dark', 'system'] &&
+             data.notificationsEnabled is bool &&
+             isNumberInRange(data.budgetWarningThreshold, 0.5, 1.0) &&
+             data.createdAt is timestamp &&
+             data.updatedAt is timestamp;
+    }
+
+    function isValidTransaction(data, uid, txId) {
+      return hasExactFields(data, [
+               'id',
+               'userId',
+               'title',
+               'amount',
+               'type',
+               'categoryId',
+               'categoryName',
+               'date',
+               'description',
+               'paymentMethod',
+               'createdAt',
+               'updatedAt'
+             ]) &&
+             data.id is string && data.id == txId &&
+             data.userId is string && data.userId == uid &&
+             isStringInLength(data.title, 1, 120) &&
+             isPositiveNumberMax(data.amount, 1000000000000) &&
+             isValidTransactionType(data.type) &&
+             isStringInLength(data.categoryId, 1, 64) &&
+             isStringInLength(data.categoryName, 1, 60) &&
+             data.date is timestamp &&
+             isStringInLength(data.description, 0, 500) &&
+             isStringInLength(data.paymentMethod, 0, 60) &&
+             data.createdAt is timestamp &&
+             data.updatedAt is timestamp;
+    }
+
+    function isValidCategory(data, uid, categoryId) {
+      return hasExactFields(data, [
+               'id',
+               'userId',
+               'name',
+               'type',
+               'iconKey',
+               'colorValue',
+               'isDefault',
+               'createdAt',
+               'updatedAt'
+             ]) &&
+             data.id is string && data.id == categoryId &&
+             data.userId is string && data.userId == uid &&
+             isStringInLength(data.name, 1, 40) &&
+             isValidTransactionType(data.type) &&
+             isStringInLength(data.iconKey, 1, 40) &&
+             data.colorValue is int &&
+             data.colorValue >= 0 && data.colorValue <= 4294967295 &&
+             data.isDefault is bool &&
+             data.createdAt is timestamp &&
+             data.updatedAt is timestamp;
+    }
+
+    function isValidBudget(data, uid, budgetId) {
+      return hasExactFields(data, [
+               'id',
+               'userId',
+               'categoryId',
+               'categoryName',
+               'monthKey',
+               'limitAmount',
+               'warningThreshold',
+               'createdAt',
+               'updatedAt'
+             ]) &&
+             data.id is string && data.id == budgetId &&
+             data.userId is string && data.userId == uid &&
+             isStringInLength(data.categoryId, 1, 64) &&
+             isStringInLength(data.categoryName, 1, 60) &&
+             data.monthKey is string &&
+             data.monthKey.matches("^\\d{4}-(0[1-9]|1[0-2])$") &&
+             isPositiveNumberMax(data.limitAmount, 1000000000000) &&
+             isNumberInRange(data.warningThreshold, 0.1, 1.0) &&
+             data.createdAt is timestamp &&
+             data.updatedAt is timestamp;
+    }
+
+    function isValidSavingsGoal(data, uid, goalId) {
+      return hasExactFields(data, [
+               'id',
+               'userId',
+               'name',
+               'targetAmount',
+               'currentAmount',
+               'targetDate',
+               'note',
+               'createdAt',
+               'updatedAt'
+             ]) &&
+             data.id is string && data.id == goalId &&
+             data.userId is string && data.userId == uid &&
+             isStringInLength(data.name, 1, 80) &&
+             isPositiveNumberMax(data.targetAmount, 1000000000000) &&
+             isNumberInRange(data.currentAmount, 0, 1000000000000) &&
+             (data.targetDate == null || data.targetDate is timestamp) &&
+             isStringInLength(data.note, 0, 300) &&
+             data.createdAt is timestamp &&
+             data.updatedAt is timestamp;
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    match /users/{uid} {
+      // Strictly owner-only; listing the users collection is forbidden.
+      allow get: if isOwner(uid);
+      allow list: if false;
+      allow create: if isOwner(uid) &&
+                       isValidUserProfile(request.resource.data, uid) &&
+                       isValidUserEmailOnCreate(request.resource.data);
+      allow update: if isOwner(uid) &&
+                       isValidUserProfile(request.resource.data, uid) &&
+                       isValidUserEmailOnUpdate(request.resource.data, resource.data) &&
+                       areImmutableFieldsUnchanged(['uid', 'createdAt']);
+      allow delete: if isOwner(uid);
+
+      match /transactions/{txId} {
+        allow read: if isOwner(uid);
+        allow create: if isOwner(uid) &&
+                         isValidTransaction(request.resource.data, uid, txId);
+        allow update: if isOwner(uid) &&
+                         isValidTransaction(request.resource.data, uid, txId) &&
+                         areImmutableFieldsUnchanged(['id', 'userId', 'createdAt']);
+        allow delete: if isOwner(uid);
+      }
+
+      match /categories/{categoryId} {
+        allow read: if isOwner(uid);
+        allow create: if isOwner(uid) &&
+                         isValidCategory(request.resource.data, uid, categoryId);
+        allow update: if isOwner(uid) &&
+                         isValidCategory(request.resource.data, uid, categoryId) &&
+                         areImmutableFieldsUnchanged(['id', 'userId', 'createdAt']);
+        allow delete: if isOwner(uid);
+      }
+
+      match /budgets/{budgetId} {
+        allow read: if isOwner(uid);
+        allow create: if isOwner(uid) &&
+                         isValidBudget(request.resource.data, uid, budgetId);
+        allow update: if isOwner(uid) &&
+                         isValidBudget(request.resource.data, uid, budgetId) &&
+                         areImmutableFieldsUnchanged(['id', 'userId', 'createdAt']);
+        allow delete: if isOwner(uid);
+      }
+
+      match /savings_goals/{goalId} {
+        allow read: if isOwner(uid);
+        allow create: if isOwner(uid) &&
+                         isValidSavingsGoal(request.resource.data, uid, goalId);
+        allow update: if isOwner(uid) &&
+                         isValidSavingsGoal(request.resource.data, uid, goalId) &&
+                         areImmutableFieldsUnchanged(['id', 'userId', 'createdAt']);
+        allow delete: if isOwner(uid);
+      }
+    }
+
+    // Default deny for all other paths.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
